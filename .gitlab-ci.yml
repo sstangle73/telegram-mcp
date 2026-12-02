@@ -24,7 +24,7 @@ test:
     - python -m pip install --quiet -r requirements.txt boto3
     - python -m unittest discover -s tests
     - python deploy.py --build-only
-    - python -m pip download --quiet --only-binary=:all: --dest build/deploy-wheels boto3
+    - 'python -m pip download --quiet --only-binary=:all: --dest build/deploy-wheels boto3'
   artifacts:
     paths: [build/lambda.zip, build/deploy-wheels/]
     expire_in: 2 weeks
