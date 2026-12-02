@@ -173,6 +173,7 @@ class Deploy(unittest.TestCase):
         self.signin_file.write_text(f"# from setup_signin.py\nLOGIN_PASSWORD_HASH={HASH}\nTOTP_SECRET={TOTP}\n"
                                     f"SIGNING_KEY={KEY}\n")
         self.clipboard = []
+        self.healthy = True
 
     def run_it(self, *argv):
         """deploy.py with these arguments; what it printed. SystemExit comes through."""
@@ -180,7 +181,7 @@ class Deploy(unittest.TestCase):
         session = mock.Mock(return_value=self.aws)
         with mock.patch.object(deploy.boto3, "Session", session), mock.patch.object(deploy, "ROOT", self.dir), \
                 mock.patch.object(deploy, "build_zip", lambda: (b"zip", "sha-1")), \
-                mock.patch.object(deploy, "to_clipboard", lambda t: self.clipboard.append(t) or True), \
+                mock.patch.object(deploy, "to_clipboard", lambda t: self.clipboard.append(t) or True),                 mock.patch.object(deploy, "healthy", lambda furl: self.healthy), \
                 mock.patch.object(sys, "argv", ["deploy.py", *argv]), mock.patch.object(deploy.time, "sleep"), \
                 mock.patch.dict(os.environ, {"API_ID": "12345", "API_HASH": "0123456789abcdef"}), \
                 mock.patch("builtins.input", side_effect=AssertionError("asked")), \
@@ -439,6 +440,50 @@ class Deploy(unittest.TestCase):
         self.assertEqual(self.aws.env["SSM_PREFIX"], "/second-copy")
         self.assertTrue(all(k.startswith("/second-copy/") for k in self.aws.params))
         self.assertIn("/second-copy/", self.aws.role_doc["Statement"][1]["Resource"])
+
+    # CI builds the zip in a job without keys (--build-only), and the deploy job ships it (--zip).
+    def zip_file(self, names=("server.py", "oauth.py", "lambda_handler.py", "telethon/__init__.py")):
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w") as z:
+            for n in names:
+                z.writestr(n, "# " + n)
+        path = self.dir / "lambda.zip"
+        path.write_bytes(buf.getvalue())
+        return path, buf.getvalue()
+
+    def test_build_only_writes_the_zip_and_asks_aws_nothing(self):
+        (self.dir / "build").mkdir()
+        out = self.run_it("--build-only")
+        self.assertEqual((self.dir / "build" / "lambda.zip").read_bytes(), b"zip")
+        self.assertEqual(self.aws.calls, [])
+        self.assertIn("built build/lambda.zip", out)
+
+    def test_a_prebuilt_zip_is_shipped_as_it_is(self):
+        self.with_signin()
+        path, data = self.zip_file()
+        self.aws.calls.clear()
+        out = self.run_it("--apply", "--zip", str(path))
+        code = [kw for _, op, kw in self.aws.calls if op == "update_function_code"]
+        self.assertEqual(code, [{"FunctionName": "telegram-mcp", "ZipFile": data}])
+        self.assertIn(f"the zip {path}", out)
+
+    def test_a_zip_without_the_server_is_refused_before_anything_changes(self):
+        path, _ = self.zip_file(names=("telethon/__init__.py",))
+        with self.assertRaises(SystemExit) as stop:
+            self.first_deploy("--zip", str(path))
+        self.assertIn("lacks the server", str(stop.exception))
+        self.assertEqual(self.aws.calls, [])
+
+    def test_a_deploy_that_doesnt_answer_fails(self):
+        self.healthy = False
+        with self.assertRaises(SystemExit) as stop:
+            self.with_signin()
+        self.assertIn("healthz didn't answer", str(stop.exception))
+
+    def test_a_dry_run_doesnt_check_health(self):
+        self.with_signin()
+        self.healthy = False
+        self.assertIn("dry run", self.run_it())
 
 
 class Policies(unittest.TestCase):

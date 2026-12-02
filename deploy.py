@@ -7,6 +7,9 @@
     python deploy.py --apply                      after a code change: update what differs
     python deploy.py --url                        print the connector URL, and put it on the clipboard
     python deploy.py --apply --only-role          just the IAM role, for someone allowed to manage IAM (see below)
+    python deploy.py --build-only                 just the zip, into build/lambda.zip (no AWS); then
+    python deploy.py --apply --zip build/lambda.zip   deploys that zip instead of building one (CI builds before the
+                                                  deploy job, so nothing installs or builds where the deploy key is)
 
 Sign-in (a password and an authenticator code, through OAuth) is the way in to prefer: its connector URL holds no
 secret. A static token is the other way: its URL, https://<host>/<token>/mcp, is the secret. A first deploy without
@@ -33,6 +36,7 @@ What it manages:
   - Its Function URL (auth NONE: the server checks sign-in and the token itself), the two public permissions a URL
     needs, and the PUBLIC_URL and ALLOWED_HOSTS that match it.
 Whoever can replace the function's code can reach the session through it, so treat deploy credentials accordingly.
+An --apply that leaves a Function URL ends by waiting up to a minute for its /healthz to answer.
 """
 import argparse
 import base64
@@ -47,6 +51,7 @@ import shutil
 import subprocess
 import sys
 import time
+import urllib.request
 import zipfile
 from pathlib import Path
 
@@ -133,6 +138,33 @@ def build_zip():
     return data, base64.b64encode(hashlib.sha256(data).digest()).decode()
 
 
+def prebuilt(path):
+    """A zip from --build-only, checked before anything is changed; its bytes and sha256 as Lambda gives it."""
+    try:
+        data = path.read_bytes()
+        names = set(zipfile.ZipFile(io.BytesIO(data)).namelist())
+    except (OSError, zipfile.BadZipFile) as e:
+        sys.exit(f"--zip {path}: {e}")
+    if not {"server.py", "oauth.py", "lambda_handler.py"} <= names:
+        sys.exit(f"--zip {path} isn't deploy.py --build-only's: it lacks the server")
+    return data, base64.b64encode(hashlib.sha256(data).digest()).decode()
+
+
+def healthy(furl, wait_s=60):
+    """True once <furl>healthz answers ok; a new version can take a moment to answer."""
+    end = time.monotonic() + wait_s
+    while True:
+        try:
+            with urllib.request.urlopen(furl.rstrip("/") + "/healthz", timeout=15) as r:
+                if r.status == 200 and r.read(16) == b"ok":
+                    return True
+        except OSError:
+            pass
+        if time.monotonic() > end:
+            return False
+        time.sleep(5)
+
+
 def to_clipboard(text):
     for cmd in (["clip"], ["pbcopy"], ["wl-copy"], ["xclip", "-selection", "clipboard"]):
         if shutil.which(cmd[0]):
@@ -191,6 +223,8 @@ def main():
     ap.add_argument("--url", nargs="?", const="auto", choices=["auto", "signin", "token"],
                     help="only show the connector URL: sign-in's if it's set up, else the token's")
     ap.add_argument("--only-role", action="store_true", help="only create or update the IAM role")
+    ap.add_argument("--build-only", action="store_true", help="only build the zip, into build/lambda.zip (no AWS)")
+    ap.add_argument("--zip", type=Path, help="deploy this zip (from --build-only) instead of building one")
     ap.add_argument("--send-limit", type=int, help="SEND_LIMIT_PER_HOUR (default: keep, or 20)")
     ap.add_argument("--blocked-chats", help="BLOCKED_CHATS, comma-separated chat ids (default: keep)")
     ap.add_argument("--name", default="telegram-mcp", help="the function's name, and the stem of the others")
@@ -202,6 +236,12 @@ def main():
     apply, name = args.apply, args.name
     do = "" if apply else "would "
     prefix, role = f"/{name}", f"{name}-lambda"
+    if args.build_only:
+        zip_bytes, sha = build_zip()
+        (ROOT / "build" / "lambda.zip").write_bytes(zip_bytes)
+        print(f"built build/lambda.zip: {len(zip_bytes) // 1024} KiB, sha256 {sha[:12]}...")
+        return
+    zipped = prebuilt(args.zip) if args.zip else None
 
     s = boto3.Session(profile_name=args.profile, region_name=args.region)
     region = s.region_name or "us-east-1"
@@ -319,8 +359,9 @@ def main():
                 print(f"{path} is in SSM now: delete it unless you also run the server locally")
 
     # 3. The code and the function.
-    zip_bytes, sha = build_zip()
-    print(f"built the zip: {len(zip_bytes) // 1024} KiB, sha256 {sha[:12]}...")
+    zip_bytes, sha = zipped or build_zip()
+    print(f"{'the zip ' + str(args.zip) if zipped else 'built the zip'}: {len(zip_bytes) // 1024} KiB, "
+          f"sha256 {sha[:12]}...")
     current = (function or {}).get("Environment", {}).get("Variables", {})
     variables = {"SSM_PREFIX": prefix,
                  "PUBLIC_URL": furl.rstrip("/") if furl else "",
@@ -412,7 +453,10 @@ def main():
 
     if not apply:
         print("dry run: nothing changed. Run again with --apply.")
-    elif furl and signin:
+        return
+    if furl and not healthy(furl):
+        sys.exit(f"deployed, but {furl}healthz didn't answer ok within a minute: see the function's logs")
+    if furl and signin:
         print(f"done: the connector URL is {furl.rstrip('/')}/mcp, and Claude asks you to sign in.")
     elif furl:
         print(f"done: {furl}<token>/mcp. python deploy.py --url puts the full connector URL on the clipboard.")
