@@ -124,7 +124,7 @@ It stores the secrets in SSM Parameter Store under `/telegram-mcp/`, as SecureSt
 - the function: Python 3.14 on arm64, 512 MB, 60 s, logs kept 30 days, and reserved concurrency 2 where the account has room (below)
 - a Function URL, with `PUBLIC_URL` and `ALLOWED_HOSTS` set to match
 
-`--url` prints the connector URL and puts it on your clipboard. Delete `data/session.txt` and `data/signin.env` afterwards unless you run a local copy too.
+An `--apply` ends by waiting up to a minute for the function's `/healthz` to answer. `--url` prints the connector URL and puts it on your clipboard. Delete `data/session.txt` and `data/signin.env` afterwards unless you run a local copy too.
 
 - **Concurrency on a new account:** a new AWS account may run 10 Lambda calls at once, and Lambda keeps 10 unreserved, so there's none to reserve. `deploy.py` says so and carries on, and the account's limit of 10 is the cap instead. Ask for a higher limit in Service Quotas if you want the cap of 2.
 - **How Claude finds sign-in here:** Function URLs rename the 401's `WWW-Authenticate` header to `x-amzn-Remapped-www-authenticate`. Clients then look for sign-in at `/.well-known/oauth-protected-resource/mcp` and `/.well-known/oauth-protected-resource`, and the server answers at both. claude.ai signs in this way.
@@ -136,6 +136,7 @@ It stores the secrets in SSM Parameter Store under `/telegram-mcp/`, as SecureSt
   - `--apply --session-file data/session.txt` after signing in to Telegram again.
   - With a token: `--apply --rotate-token` gives a new token URL, `--apply --no-token` turns the token off, and `--url token` puts the token URL on your clipboard. `--rotate-token` also adds a token alongside sign-in.
   - `--send-limit` and `--blocked-chats` change those settings, and `--name` keeps several copies in one account.
+- **From CI:** `--build-only` builds the zip into `build/lambda.zip` with no AWS credentials, and `--apply --zip build/lambda.zip` deploys that zip, so a deploy job needn't install or build anything where its key is. This project's own [.gitlab-ci.yml](.gitlab-ci.yml) does that for the maintainer's copy.
 
 ### B. Any container host
 
@@ -264,7 +265,7 @@ The `resource` must be exactly the URL you add in Claude: `PUBLIC_URL` plus `/mc
 .venv/bin/python -m unittest discover -s tests
 ```
 
-The tests run the guards against a fake Telegram. They also run the token gate, the whole sign-in (discovery, both client types, the page, codes, tokens and refresh), `login.py` and `setup_signin.py`, the MCP SDK through the Lambda handler, and `deploy.py` against a fake AWS. Tests marked `expectedFailure` are known bugs, each with a comment saying what's wrong. `requirements.txt` pins every package, and both the image and the Lambda zip are built from it. Issues and merge requests on GitLab are welcome; for anything security-related, see below first.
+The tests run the guards against a fake Telegram. They also run the token gate, the whole sign-in (discovery, both client types, the page, codes, tokens and refresh), `login.py` and `setup_signin.py`, the MCP SDK through the Lambda handler, and `deploy.py` against a fake AWS. Tests marked `expectedFailure` are known bugs, each with a comment saying what's wrong. `requirements.txt` pins every package, and both the image and the Lambda zip are built from it. GitLab CI runs them on every merge request. Issues and merge requests on GitLab are welcome; for anything security-related, see below first.
 
 | File | What it is |
 |---|---|
@@ -274,6 +275,7 @@ The tests run the guards against a fake Telegram. They also run the token gate, 
 | `Dockerfile`, `docker-compose.yml` | The image, for container hosts and your own server |
 | `lambda_handler.py` | Lambda's entry point: Function URL requests into the ASGI app, on one long-lived event loop |
 | `deploy.py`, `aws/deploy-policy.json` | The Lambda deploy, and the IAM policy for a deployer without IAM rights |
+| `.gitlab-ci.yml` | The tests on every merge request; a merge to `main` deploys the maintainer's copy |
 
 ## Security
 
